@@ -8,7 +8,7 @@ import waitress
 from pyroaring import BitMap
 from flask import Flask, request, Response
 import msgpack
-from model import NetTransformer, Net, load_model, GLOBAL_MAX, ACTIONS_MAX
+from model import load_model, model_from_checkpoint, select_checkpoint_path, GLOBAL_MAX
 
 # Device setup
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -36,20 +36,19 @@ def init(deck: str, version: int, port: int):
 
     model_dir = f"models/{deck}/ver{version}"
     ignore_path = f"{model_dir}/ignore.roar"
-    model_path = f"{model_dir}/model.pt.gz"
+    model_path = select_checkpoint_path(model_dir)
 
     with open(ignore_path, "rb") as f:
         IGNORE_BM = BitMap.deserialize(f.read())
 
     VALID_RANGE = BitMap(range(GLOBAL_MAX))
 
-    server_model = NetTransformer(GLOBAL_MAX, ACTIONS_MAX).to(DEVICE).eval()
-    ckpt = load_model(model_path)
-    server_model.load_state_dict(ckpt["model_state_dict"])
+    ckpt = load_model(model_path, map_location="cpu")
+    server_model = model_from_checkpoint(ckpt, DEVICE).eval()
 
     threading.Thread(target=worker_loop, daemon=True).start()
 
-    print(f"[INIT] deck={deck} ver={version} port={port} device={DEVICE}")
+    print(f"[INIT] deck={deck} ver={version} port={port} device={DEVICE} model={model_path}")
     waitress.serve(app, host="127.0.0.1", port=port, threads=6)
 
 class Pending:

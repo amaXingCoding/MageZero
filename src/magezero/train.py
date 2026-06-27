@@ -9,11 +9,40 @@ import gzip
 import shutil
 
 import test
-from model import NetTransformer, Net, load_model, GLOBAL_MAX, ACTIONS_MAX, PRIORITY_A_MAX, PRIORITY_B_MAX, TARGETS_MAX, BINARY_MAX, ActionType, lambda_pA, lambda_pB, lambda_t, lambda_b, normalize_policy_labels
+from model import NetTransformer, load_model, load_checkpoint_into_model, model_checkpoint, select_checkpoint_path, GLOBAL_MAX, ACTIONS_MAX, PRIORITY_A_MAX, PRIORITY_B_MAX, TARGETS_MAX, BINARY_MAX, ActionType, lambda_pA, lambda_pB, lambda_t, lambda_b, normalize_policy_labels
 from dataset import H5Indexed, collate_batch,  create_redundancy_ignore_list, filter_opponent_states
 from pyroaring import BitMap
 
 #add training data under: data/{deck name}/ver{your version num}/training/{your data}.hdf5
+
+
+DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+
+def kept_feature_ids(ignore: BitMap):
+    kept = BitMap(range(GLOBAL_MAX)) - ignore
+    return torch.tensor(list(kept), dtype=torch.long)
+
+
+def save_checkpoint(path, model, epoch, opt_sparse, opt_dense, avg_p_loss, avg_v_loss):
+    temp_path = path.replace('.gz', '.tmp')
+    torch.save(
+        model_checkpoint(
+            model,
+            epoch,
+            opt_sparse=opt_sparse,
+            opt_dense=opt_dense,
+            avg_p_loss=avg_p_loss,
+            avg_v_loss=avg_v_loss,
+        ),
+        temp_path,
+    )
+
+    with open(temp_path, 'rb') as f_in:
+        with gzip.open(path, 'wb', compresslevel=1) as f_out:
+            shutil.copyfileobj(f_in, f_out, length=16 * 1024 * 1024)
+
+    os.remove(temp_path)
 
 
 
@@ -33,16 +62,12 @@ def train(
     print("Generating ignore list from dataset to use for model")
     ignore_list = create_redundancy_ignore_list(ds_raw)
 
-    # model and data loaders
-    model = NetTransformer(GLOBAL_MAX, ACTIONS_MAX).cuda()
-
     # optional start point
+    checkpoint = None
     if use_checkpoint:
-        checkpoint_path = f"models/{deck}/ver{version}/model.pt.gz"
+        checkpoint_path = select_checkpoint_path(f"models/{deck}/ver{version}")
         try:
-            #checkpoint = torch.load(checkpoint_path, map_location="cuda")
-            checkpoint = load_model(checkpoint_path)
-            model.load_state_dict(checkpoint['model_state_dict'])
+            checkpoint = load_model(checkpoint_path, map_location="cpu")
             with open(f"models/{deck}/ver{version}/ignore.roar", "rb") as f:
                 ignore_list2 = BitMap.deserialize(f.read())
                 ignore_list.intersection_update(ignore_list2)
@@ -50,8 +75,10 @@ def train(
             print(f"intersected with previous ignore list: {len(ignore_list2)} for final ignore list: {len(ignore_list)} leaving {GLOBAL_MAX-len(ignore_list)} features")
             print(f"Successfully loaded checkpoint from {checkpoint_path}")
         except FileNotFoundError:
+            checkpoint = None
             print(f"INFO: Checkpoint file not found at {checkpoint_path}. Starting from scratch.")
         except Exception as e:
+            checkpoint = None
             print(f"ERROR: Could not load checkpoint. {e}. Starting from scratch.")
 
     if not make_ignore_list: ignore_list = []
@@ -60,6 +87,12 @@ def train(
     ignore = BitMap(ignore_list)  # iterable of ints
     with open(f"models/{deck}/ver{version}/ignore.roar", "wb") as f:
         f.write(ignore.serialize())
+
+    feature_ids = kept_feature_ids(ignore) if len(ignore) > 0 else None
+    model = NetTransformer(GLOBAL_MAX, ACTIONS_MAX, feature_ids=feature_ids)
+    if checkpoint is not None:
+        load_checkpoint_into_model(model, checkpoint)
+    model = model.to(DEVICE)
 
     #data sets with redundant filter
     ds = H5Indexed(f"data/{deck}/ver{version}/training", ignore_list)
@@ -101,12 +134,12 @@ def train(
 
         for batch_indices, batch_offsets, batch_policy_labels, batch_value_labels, is_players, action_types in dl:
             # Move new input tensors to CUDA
-            batch_indices = batch_indices.cuda()
-            batch_offsets = batch_offsets.cuda()
-            batch_policy_labels = batch_policy_labels.cuda()
-            batch_value_labels = batch_value_labels.cuda()
-            is_players = is_players.cuda().squeeze(-1).to(torch.bool)
-            action_types = action_types.cuda().squeeze(-1).to(torch.long)
+            batch_indices = batch_indices.to(DEVICE)
+            batch_offsets = batch_offsets.to(DEVICE)
+            batch_policy_labels = batch_policy_labels.to(DEVICE)
+            batch_value_labels = batch_value_labels.to(DEVICE)
+            is_players = is_players.to(DEVICE).squeeze(-1).to(torch.bool)
+            action_types = action_types.to(DEVICE).squeeze(-1).to(torch.long)
 
             # Model call uses indices and offsets
             priority_logits, opponent_priority_logits, target_logits, binary_logits ,value_pred = model(batch_indices, batch_offsets)
@@ -200,45 +233,11 @@ def train(
             if val_loss < best_val_loss:
                 best_val_loss = val_loss
                 checkpoint_save_path = f"models/{deck}/ver{version}/best.pt.gz"
-                temp_path = checkpoint_save_path.replace('.gz', '.tmp')
-
-                # Save uncompressed
-                torch.save({
-                    'epoch': epoch,
-                    'model_state_dict': model.state_dict(),
-                    'optimizer_sparse_state_dict': opt_sparse.state_dict(),
-                    'optimizer_dense_state_dict': opt_dense.state_dict(),
-                    'avg_p_loss': avg_pA_loss,
-                    'avg_v_loss': avg_v_loss,
-                }, temp_path)
-
-                # Stream-compress in chunks (constant memory)
-                with open(temp_path, 'rb') as f_in:
-                    with gzip.open(checkpoint_save_path, 'wb', compresslevel=1) as f_out:
-                        shutil.copyfileobj(f_in, f_out, length=16 * 1024 * 1024)  # 16MB chunks
-
-                os.remove(temp_path)
+                save_checkpoint(checkpoint_save_path, model, epoch, opt_sparse, opt_dense, avg_pA_loss, avg_v_loss)
 
         #TODO: make validation based checkpoint schedule
         checkpoint_save_path = f"models/{deck}/ver{version}/model.pt.gz"
-        temp_path = checkpoint_save_path.replace('.gz', '.tmp')
-
-        # Save uncompressed
-        torch.save({
-            'epoch': epoch,
-            'model_state_dict': model.state_dict(),
-            'optimizer_sparse_state_dict': opt_sparse.state_dict(),
-            'optimizer_dense_state_dict': opt_dense.state_dict(),
-            'avg_p_loss': avg_pA_loss,
-            'avg_v_loss': avg_v_loss,
-        }, temp_path)
-
-        # Stream-compress in chunks (constant memory)
-        with open(temp_path, 'rb') as f_in:
-            with gzip.open(checkpoint_save_path, 'wb', compresslevel=1) as f_out:
-                shutil.copyfileobj(f_in, f_out, length=16 * 1024 * 1024)  # 16MB chunks
-
-        os.remove(temp_path)
+        save_checkpoint(checkpoint_save_path, model, epoch, opt_sparse, opt_dense, avg_pA_loss, avg_v_loss)
 
 if __name__ == "__main__":
     import argparse
